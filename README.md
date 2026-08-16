@@ -26,8 +26,18 @@ not the minor mode's function name (which ends in `-mode`):
 
 ### verilog-highlight-begin-end
 
-Highlights the region between a matching `begin`/`end` pair when point is at
-either keyword, the way `show-paren-mode` does for literal parens.
+Highlights the region between a matching pair of block keywords when point is at
+either keyword, the way `show-paren-mode` does for literal parens. Two pairs are
+covered:
+
+| Opening | Closing |
+|---------|---------|
+| `begin` | `end` |
+| `fork`  | `join`, `join_any`, `join_none` |
+
+Each pair is matched on its own, so a `fork` block nested in a `begin` block
+(or the reverse) highlights correctly. The file keeps its `begin`/`end` name,
+and with it its symbol prefix, now that it covers `fork`/`join` too.
 
 Loading the file enables nothing by itself. Turn the mode on per buffer with
 `M-x verilog-highlight-begin-end-mode`, or in every Verilog buffer:

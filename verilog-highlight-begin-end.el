@@ -1,18 +1,23 @@
 ;;; verilog-highlight-begin-end.el --- Highlight matching begin/end in verilog-mode -*- lexical-binding: t; -*-
 
 ;; Author: Yuriy VG <yuravg@gmail.com>
-;; Version: 1.0.0
+;; Version: 1.1.0
 ;; URL: https://github.com/yuravg/verilog-mode-extras
 ;; Keywords: languages, tools
 ;; Package-Requires: ((emacs "29.1"))
 
 ;;; Commentary:
 
-;; Analogous to `show-paren-mode', but for Verilog's `begin' ... `end'
-;; keyword pairs instead of literal parens/brackets.
+;; Analogous to `show-paren-mode', but for Verilog's block keyword
+;; pairs instead of literal parens/brackets:
 ;;
-;; When point sits right before "begin" or right after "end", the
-;; whole enclosed expression gets highlighted with an overlay.
+;;     begin ... end
+;;     fork  ... join / join_any / join_none
+;;
+;; When point sits right before an opening keyword or right after a
+;; closing one, the whole enclosed block gets highlighted with an
+;; overlay.  The file keeps its begin/end name, and with it its symbol
+;; prefix, now that it covers fork/join too.
 ;;
 ;; Loading this file enables nothing on its own.  Turn the mode on per
 ;; buffer with M-x verilog-highlight-begin-end-mode, or in every
@@ -29,22 +34,23 @@
 ;;;; Customization
 
 (defgroup verilog-highlight-begin-end nil
-  "Highlight matching Verilog `begin'/`end' pairs."
+  "Highlight matching Verilog block keyword pairs.
+Covers `begin'/`end' and `fork'/`join'."
   :group 'languages
   :prefix "verilog-highlight-begin-end-")
 
 (defcustom verilog-highlight-begin-end-style 'expression
-  "How to highlight a matching Verilog `begin'/`end' pair.
+  "How to highlight a matching Verilog block keyword pair.
 The value `expression' highlights the whole block between the two
-keywords.  The value `keywords' highlights only the `begin' and
-`end' keywords themselves, leaving the block body untouched.
-These mirror the like-named values of `show-paren-style'."
+keywords.  The value `keywords' highlights only the keywords
+themselves, leaving the block body untouched.  These mirror the
+like-named values of `show-paren-style'."
   :type '(choice (const :tag "Whole block between the keywords" expression)
                  (const :tag "The begin/end keywords only" keywords))
   :group 'verilog-highlight-begin-end)
 
 (defcustom verilog-highlight-begin-end-max-distance 102400
-  "How far to search for the partner of a `begin'/`end' keyword.
+  "How far to search for the partner of a block keyword.
 The value is a character distance from the starting keyword.  The
 search gives up there, so a keyword whose partner is far away, or
 which has no partner at all, costs a bounded amount of work rather
@@ -59,17 +65,25 @@ limit.  The default matches `blink-matching-paren-distance'."
 
 (defface verilog-highlight-begin-end-face
   '((t :inherit show-paren-match))
-  "Face used to highlight a matching Verilog begin/end pair."
+  "Face used to highlight a matching Verilog block keyword pair."
   :group 'verilog-highlight-begin-end)
 
 ;;;; Constants
 
-(defconst verilog-highlight-begin-end--keyword-re
-  "\\_<\\(begin\\|end\\)\\_>"
-  "Regexp matching a lone Verilog `begin' or `end' keyword.
-The symbol boundaries are what keep the rest of the `end...'
-keyword family (`endmodule', `endcase', `endfunction', ...) and
-identifiers such as `end_of_frame' out of the match.")
+(defconst verilog-highlight-begin-end--block-delimiters
+  '(("\\_<begin\\_>" . "\\_<end\\_>")
+    ("\\_<fork\\_>"  . "\\_<join\\(?:_any\\|_none\\)?\\_>"))
+  "Verilog block keyword pairs, as OPENER-REGEXP . CLOSER-REGEXP conses.
+Each pair is scanned on its own, counting only its own two
+keywords.  That is what makes a `fork' block inside a `begin'
+block, or the reverse, match correctly: neither scan ever sees the
+other pair's keywords, and Verilog blocks nest properly.
+
+The symbol boundaries carry the weight in both entries.  They keep
+the rest of the `end...' keyword family (`endmodule', `endcase',
+`endfunction', ...) and identifiers such as `end_of_frame' out of
+the `end' match, and they stop `join' from matching the first four
+characters of `join_any' or `join_none'.")
 
 (defconst verilog-highlight-begin-end--overlay-property
   'verilog-highlight-begin-end
@@ -81,7 +95,7 @@ overlays that are no longer on
 ;;;; Overlays
 
 (defvar verilog-highlight-begin-end--overlays nil
-  "Overlays currently highlighting a begin/end pair, in any buffer.
+  "Overlays currently highlighting a block keyword pair, in any buffer.
 Deliberately global rather than buffer-local, for two reasons.
 The overlays must stay deletable from whichever buffer the next
 command happens to run in, since that is how the highlight gets
@@ -102,7 +116,7 @@ single overlay.")
     (push overlay verilog-highlight-begin-end--overlays)))
 
 (defun verilog-highlight-begin-end--unhighlight ()
-  "Delete every overlay currently highlighting a begin/end pair.
+  "Delete every overlay currently highlighting a block keyword pair.
 Safe to call from any buffer, and safe to call twice: deleting an
 already deleted overlay does nothing."
   (mapc #'delete-overlay verilog-highlight-begin-end--overlays)
@@ -141,98 +155,132 @@ as their unbounded BOUND argument."
           (min (point-max) (+ start distance))
         (max (point-min) (- start distance))))))
 
-(defun verilog-highlight-begin-end--scan (start dir)
-  "Find the begin/end keyword matching the one point started at.
+(defun verilog-highlight-begin-end--delimiter-regexp (delimiters)
+  "Return a regexp matching either keyword of DELIMITERS.
+DELIMITERS is one entry of
+`verilog-highlight-begin-end--block-delimiters'.  Group 1 of the
+result matches its opening keyword and group 2 its closing one, so
+a scan can tell which of the two it just stepped over."
+  (concat "\\(?1:" (car delimiters) "\\)\\|\\(?2:" (cdr delimiters) "\\)"))
+
+(defun verilog-highlight-begin-end--scan (start dir delimiters)
+  "Find the block keyword matching the one point started at.
 Scan from START in direction DIR, 1 for forward or -1 for
-backward.  Keywords inside comments and string literals are
-ignored, so a commented-out `begin' does not shift the match.
-Give up after `verilog-highlight-begin-end-max-distance'
-characters.  Return the bounds of the matching keyword as a cons
-cell of buffer positions, or nil if no match was found."
+backward, for the partner of DELIMITERS, one entry of
+`verilog-highlight-begin-end--block-delimiters'.  Keywords inside
+comments and string literals are ignored, so a commented-out
+`begin' does not shift the match.  Give up after
+`verilog-highlight-begin-end-max-distance' characters.  Return the
+bounds of the matching keyword as a cons cell of buffer positions,
+or nil if no match was found."
   (save-excursion
     (goto-char start)
     (let ((depth 1)
           (case-fold-search nil)
-          (opening (if (> dir 0) "begin" "end"))
+          ;; Going forward it is the opening keyword that nests one level
+          ;; deeper; going backward, the closing one.
+          (deepening-group (if (> dir 0) 1 2))
+          (regexp (verilog-highlight-begin-end--delimiter-regexp delimiters))
           (bound (verilog-highlight-begin-end--search-bound start dir)))
       (catch 'found
         (while (if (> dir 0)
-                   (re-search-forward
-                    verilog-highlight-begin-end--keyword-re bound t)
-                 (re-search-backward
-                  verilog-highlight-begin-end--keyword-re bound t))
+                   (re-search-forward regexp bound t)
+                 (re-search-backward regexp bound t))
           ;; Read the match before `syntax-ppss', which may clobber match data.
-          (let ((keyword (match-string 1))
+          (let ((deepens (match-beginning deepening-group))
                 (bounds (cons (match-beginning 0) (match-end 0))))
             (unless (verilog-highlight-begin-end--in-comment-or-string-p
                      (car bounds))
-              (if (string= keyword opening)
+              (if deepens
                   (setq depth (1+ depth))
                 (setq depth (1- depth))
                 (when (zerop depth)
                   (throw 'found bounds))))))
         nil))))
 
-(defun verilog-highlight-begin-end--pair-at-point ()
-  "Return the begin/end pair point is sitting at, or nil.
-The pair is returned as the list
-\(BEGIN-START BEGIN-END END-START END-END) of buffer positions.
-Point qualifies right before a `begin' or right after an `end',
-the two spots at which `show-paren-mode' reacts to a paren.  Nil
-means point is not at a keyword, the keyword is commented out or
-inside a string, or its partner was not found."
-  (let ((case-fold-search nil))
+(defun verilog-highlight-begin-end--pair-for-delimiters (delimiters)
+  "Return the DELIMITERS block point is sitting at, or nil.
+DELIMITERS is one entry of
+`verilog-highlight-begin-end--block-delimiters'.  The value has the
+shape `verilog-highlight-begin-end--pair-at-point' describes."
+  (let ((case-fold-search nil)
+        (opener (car delimiters))
+        (closer (cdr delimiters)))
     (cond
-     ;; Point is right before "begin" -> look forward for the matching "end".
-     ((looking-at "\\_<begin\\_>")
+     ;; Point is right before the opening keyword -> look forward for its
+     ;; partner.
+     ((looking-at opener)
       ;; Read the match before `syntax-ppss', which may clobber match data.
       (let ((opening (cons (match-beginning 0) (match-end 0))))
         (unless (verilog-highlight-begin-end--in-comment-or-string-p
                  (car opening))
-          (let ((closing (verilog-highlight-begin-end--scan (cdr opening) 1)))
+          (let ((closing (verilog-highlight-begin-end--scan
+                          (cdr opening) 1 delimiters)))
             (when closing
               (list (car opening) (cdr opening) (car closing) (cdr closing)))))))
-     ;; Point is right after "end" -> look backward for the matching "begin".
-     ;; Limiting the look-back to the current line is deliberate, not a
-     ;; shortcut: "end" never spans a line break, so nothing on an earlier
-     ;; line can be the keyword point sits immediately after.  Point at
-     ;; column 0 of the line following an "end" therefore highlights
+     ;; Point is right after the closing keyword -> look backward for its
+     ;; partner.  Limiting the look-back to the current line is deliberate,
+     ;; not a shortcut: no keyword spans a line break, so nothing on an
+     ;; earlier line can be the keyword point sits immediately after.  Point
+     ;; at column 0 of the line following an "end" therefore highlights
      ;; nothing, matching how `show-paren-mode' ignores a close paren left
      ;; on the previous line.
-     ((looking-back "\\_<end\\_>" (line-beginning-position))
+     ((looking-back closer (line-beginning-position))
       (let ((closing (cons (match-beginning 0) (match-end 0))))
         (unless (verilog-highlight-begin-end--in-comment-or-string-p
                  (car closing))
-          (let ((opening (verilog-highlight-begin-end--scan (car closing) -1)))
+          (let ((opening (verilog-highlight-begin-end--scan
+                          (car closing) -1 delimiters)))
             (when opening
               (list (car opening) (cdr opening)
                     (car closing) (cdr closing))))))))))
 
+(defun verilog-highlight-begin-end--pair-at-point ()
+  "Return the block keyword pair point is sitting at, or nil.
+The pair is returned as the list
+\(OPEN-START OPEN-END CLOSE-START CLOSE-END) of buffer positions.
+Point qualifies right before an opening keyword (`begin', `fork')
+or right after a closing one (`end', `join', `join_any',
+`join_none'), the two spots at which `show-paren-mode' reacts to a
+paren.  Nil means point is not at a keyword, the keyword is
+commented out or inside a string, or its partner was not found.
+
+Only one entry of `verilog-highlight-begin-end--block-delimiters'
+can match at a given point, since no keyword belongs to two of
+them, so the first pair found is the answer."
+  (catch 'found
+    (dolist (delimiters verilog-highlight-begin-end--block-delimiters)
+      (let ((pair (verilog-highlight-begin-end--pair-for-delimiters delimiters)))
+        (when pair
+          (throw 'found pair))))
+    nil))
+
 ;;;; Highlight update
 
 (defun verilog-highlight-begin-end--update ()
-  "Highlight the begin/end pair at point, clearing any previous one.
+  "Highlight the block keyword pair at point, clearing any previous one.
 Highlights according to `verilog-highlight-begin-end-style', the
 way `show-paren-mode' does for literal parens."
   (verilog-highlight-begin-end--unhighlight)
   (pcase (verilog-highlight-begin-end--pair-at-point)
-    (`(,begin-start ,begin-end ,end-start ,end-end)
+    (`(,open-start ,open-end ,close-start ,close-end)
      (if (eq verilog-highlight-begin-end-style 'keywords)
          (progn
-           (verilog-highlight-begin-end--highlight begin-start begin-end)
-           (verilog-highlight-begin-end--highlight end-start end-end))
+           (verilog-highlight-begin-end--highlight open-start open-end)
+           (verilog-highlight-begin-end--highlight close-start close-end))
        ;; An empty block has nothing between the keywords to highlight.
-       (when (< begin-end end-start)
-         (verilog-highlight-begin-end--highlight begin-end end-start))))))
+       (when (< open-end close-start)
+         (verilog-highlight-begin-end--highlight open-end close-start))))))
 
 ;;;; Mode definition
 
 ;;;###autoload
 (define-minor-mode verilog-highlight-begin-end-mode
-  "Highlight the region between matching Verilog `begin'/`end' pairs.
+  "Highlight the region between matching Verilog block keywords.
+Covers `begin' ... `end' and `fork' ... `join'/`join_any'/`join_none'.
 Works the same way `show-paren-mode' highlights the contents of
-parens: with point right before a `begin' or right after an `end',
-the pair is located and highlighted according to
+parens: with point right before an opening keyword or right after a
+closing one, the pair is located and highlighted according to
 `verilog-highlight-begin-end-style'."
   :lighter nil
   ;; Both directions start from a clean buffer: the sweep also reclaims
@@ -251,7 +299,7 @@ the pair is located and highlighted according to
 ;; variable, which `define-minor-mode' creates.
 
 (defun verilog-highlight-begin-end--post-command ()
-  "Refresh the begin/end highlight after every command.
+  "Refresh the block keyword highlight after every command.
 This runs from the global value of `post-command-hook', in every
 buffer, and always clears the old highlight before deciding
 whether to draw a new one.  A buffer-local hook would not do: it
